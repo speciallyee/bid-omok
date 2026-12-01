@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>입찰 오목</title>
+<meta name="description" content="이어진 3칸을 고르고 코인으로 봉인 입찰해 돌을 따내는 오목. 온라인 1:1, 한 화면 2인, 컴퓨터 대전.">
+<meta property="og:title" content="입찰 오목">
+<meta property="og:description" content="세 칸을 고르고, 코인을 걸고, 다섯을 잇는다. 링크 하나로 친구와 온라인 대전.">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#c98b42">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d9a55e'/%3E%3Ccircle cx='12' cy='12' r='7' fill='%23151515'/%3E%3Ccircle cx='21' cy='20.5' r='7' fill='%23f6f5f0' stroke='%23a29c8f'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Black+Han+Sans&family=IBM+Plex+Mono:wght@500;600&family=IBM+Plex+Sans+KR:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="css/style.css">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <h1>입찰 오목</h1>
+      <p>세 칸을 고르고, 코인을 걸고, 다섯을 잇는다.</p>
+      <div class="meta" id="meta"></div>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="btn ghost" id="btnRules">규칙</button>
+      <button type="button" class="btn" id="btnNew">새 게임</button>
+    </div>
+  </header>
+
+  <main class="table">
+    <section class="board-col" aria-label="오목판">
+      <div class="board-frame"><svg id="board" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="입찰 오목 판"></svg></div>
+      <div class="caption"><span id="capText" aria-live="polite"></span><span id="flash" class="flash" role="status" hidden></span></div>
+      <div class="legend">
+        <span><i class="lg-dot"></i>직전 라운드에 놓인 돌</span>
+        <span><i class="lg-ring"></i>경매에 오른 칸</span>
+        <span><i class="lg-hint"></i>이어서 고를 수 있는 칸</span>
+      </div>
+    </section>
+
+    <aside class="side">
+      <div class="players" id="players"></div>
+      <section class="phase" id="phase"><div class="banners" id="banners"></div><div class="phase-body" id="phaseBody"></div></section>
+      <section class="room" id="roomBox" hidden></section>
+      <section class="log">
+        <h3>경매 기록</h3>
+        <ol id="log"></ol>
+      </section>
+      <section class="howto" aria-label="라운드 진행 순서">
+        <h3>한 라운드</h3>
+        <ol>
+          <li><b>3칸 선택</b><span>선택자가 가로·세로·대각으로 이어진 빈 칸 3개를 고릅니다.</span></li>
+          <li><b>봉인 입찰</b><span>두 사람이 칸마다 걸 코인을 몰래 정합니다.</span></li>
+          <li><b>공개</b><span>칸마다 더 많이 건 사람의 돌이 놓입니다. 동점이면 선택자가 가져갑니다.</span></li>
+        </ol>
+        <p class="howto-coin" id="howtoCoin"></p>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="foot">
+    <span>입찰 오목 · 브라우저만으로 돌아가는 정적 웹 게임</span>
+    <span>온라인 대전은 두 브라우저를 WebRTC로 직접 연결합니다.</span>
+  </footer>
+</div>
+
+<!-- 규칙 -->
+<div class="overlay" id="rulesOverlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="rulesTitle">
+    <h2 id="rulesTitle">입찰 오목 규칙</h2>
+    <ol class="rules">
+      <li><b>목표.</b> 가로·세로·대각선으로 내 돌 5개를 먼저 이으면 이깁니다. 판과 승리 조건은 오목과 같습니다.</li>
+      <li><b>3칸 고르기.</b> 라운드마다 선택자가 이어진 빈 칸 3개를 고릅니다. 선택자는 흑부터 번갈아 맡습니다.</li>
+      <li><b>봉인 입찰.</b> 두 사람이 세 칸 각각에 걸 코인을 몰래 정합니다. 세 칸 합계는 가진 코인을 넘을 수 없고, 0도 걸 수 있습니다.</li>
+      <li><b>공개.</b> 칸마다 더 많이 건 사람이 그 칸에 자기 돌을 놓습니다.</li>
+      <li><b>동점은 선택자.</b> 금액이 같은 칸은 그 라운드에 3칸을 고른 사람이 가져갑니다.
+        <div class="example" aria-label="동점 예시">
+          <span></span><span class="h">1</span><span class="h">2</span><span class="h">3</span>
+          <span class="l">백 입찰</span><span>8</span><span>1</span><span>1</span>
+          <span class="l">흑 입찰</span><span>8</span><span>1</span><span>1</span>
+        </div>
+        백이 고른 라운드라면 세 칸 모두 백, 흑이 고른 라운드라면 세 칸 모두 흑이 가져갑니다.</li>
+      <li><b>코인 지급.</b> 라운드마다 두 사람 모두 10코인을 받습니다. 입찰한 코인은 낙찰 여부와 관계없이 사라집니다.</li>
+      <li><b>절반 이월.</b> 입찰하지 않고 남긴 코인은 절반만 다음 라운드로 넘어가고, 소수점은 버립니다. 예: 10코인 중 5만 걸면 남은 5의 절반 2.5에서 버림해 2코인이 이월되어, 다음 라운드는 10 + 2 = 12코인으로 시작합니다.</li>
+      <li><b>최대 15코인.</b> 지급분과 이월분을 합쳐 한 라운드에 15코인을 넘게 가질 수 없습니다.</li>
+      <li><b>동시 오목.</b> 한 라운드에 두 사람이 함께 오목을 만들면 그 라운드의 선택자가 이깁니다.</li>
+      <li><b>무승부.</b> 더 고를 수 있는 빈 3칸이 없으면 무승부입니다.</li>
+    </ol>
+    <p class="note">온라인 대전에서는 각자 자기 화면에서 입찰합니다. 입찰액은 암호화된 값(해시)으로 먼저 봉인되고, 두 사람이 모두 봉인한 뒤에 공개되므로 상대 금액을 미리 볼 수 없습니다.</p>
+    <div class="actions"><button type="button" class="btn pick" data-close>확인</button></div>
+  </div>
+</div>
+
+<!-- 새 게임 / 온라인 방 -->
+<div class="overlay" id="lobby" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="lobbyTitle">
+    <h2 id="lobbyTitle">새 게임</h2>
+    <form id="setForm" class="lobby-form">
+      <fieldset class="seg">
+        <legend>대전 방식</legend>
+        <label><input type="radio" name="mode" value="online" id="mOnline"><span>온라인 1:1</span></label>
+        <label><input type="radio" name="mode" value="local" id="mLocal"><span>한 화면 2인</span></label>
+        <label><input type="radio" name="mode" value="ai" id="mAi"><span>컴퓨터와 대전</span></label>
+      </fieldset>
+      <p class="muted small" id="modeHint"></p>
+      <fieldset class="seg" id="colorField">
+        <legend id="colorLegend">내 돌</legend>
+        <label><input type="radio" name="human" value="1" id="cB"><span>흑 · 1라운드 선택자</span></label>
+        <label><input type="radio" name="human" value="2" id="cW"><span>백</span></label>
+      </fieldset>
+      <details class="rule-opts">
+        <summary id="ruleSummary">규칙 설정</summary>
+        <div class="rule-body">
+          <div class="field-row">
+            <label class="field"><span>라운드마다 지급 코인</span><input type="number" name="grant" id="sGrant" min="1" max="999" step="1" inputmode="numeric"></label>
+            <label class="field"><span>최대 보유 코인</span><input type="number" name="cap" id="sCap" min="1" max="999" step="1" inputmode="numeric"></label>
+          </div>
+          <fieldset class="seg">
+            <legend>판 크기</legend>
+            <label><input type="radio" name="size" value="15" id="sz15"><span>15 × 15</span></label>
+            <label><input type="radio" name="size" value="19" id="sz19"><span>19 × 19</span></label>
+          </fieldset>
+          <fieldset class="seg">
+            <legend>6목 이상</legend>
+            <label><input type="radio" name="exact" value="0" id="ex0"><span>승리로 인정</span></label>
+            <label><input type="radio" name="exact" value="1" id="ex1"><span>정확히 5목만 승리</span></label>
+          </fieldset>
+        </div>
+      </details>
+      <p class="note" id="leaveNote" hidden>새 게임을 시작하면 지금 들어가 있는 온라인 방에서 나갑니다.</p>
+      <div class="actions">
+        <button type="button" class="btn ghost" data-close>닫기</button>
+        <button type="submit" class="btn pick" id="lobbySubmit">방 만들기</button>
+      </div>
+    </form>
+    <div class="join">
+      <h3>받은 방 코드로 참가</h3>
+      <form id="joinForm" class="join-row">
+        <input id="joinCode" name="code" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="예: K7QX2" aria-label="방 코드">
+        <button type="submit" class="btn">참가</button>
+      </form>
+    </div>
+  </div>
+</div>
+</body>
+</html>
