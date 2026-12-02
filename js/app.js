@@ -9,6 +9,7 @@ const mq = q => !!(window.matchMedia && window.matchMedia(q).matches);
 const RM = mq('(prefers-reduced-motion: reduce)');
 const COARSE = mq('(pointer: coarse)');
 const GAP = 40, PAD = 42, RAD = 18;
+const PROTO = 2; // 온라인 통신 버전: 방장과 참가자가 다르면 새로고침을 안내한다 (통신 방식을 바꾸면 올릴 것)
 const PREFS_KEY = 'bid-omok:prefs:v1', HOST_KEY = 'bid-omok:host:', SECRET_KEY = 'bid-omok:secret:', CID_KEY = 'bid-omok:cid';
 const svg = $('board');
 
@@ -25,6 +26,10 @@ const A = {
   ready: false, guestSeen: false, placeholder: false, slow: false,
   secret: null,              // 내 봉인 입찰 {gid, round, bids, salt, hash}
   openSent: '', uncommitSent: '', verify: '', verifiedKey: '',
+  // 시간 제한
+  offset: 0,                 // 참가자: 방장 시계 - 내 시계
+  pausedAt: null, pauses: new Set(),
+  lastSeen: 0, lastPing: 0,  // 연결 확인 신호
 };
 window.bidOmok = A; // 브라우저 콘솔에서 상태를 볼 수 있게
 
@@ -90,12 +95,13 @@ function resetRoundUI() {
 function leaveOnline() {
   if (A.link) A.link.destroy();
   Object.assign(A, { link: null, role: null, code: '', conn: 'idle', ready: false, guestSeen: false, placeholder: false, slow: false,
-    secret: null, openSent: '', uncommitSent: '', verify: '', verifiedKey: '' });
+    secret: null, openSent: '', uncommitSent: '', verify: '', verifiedKey: '', offset: 0, pausedAt: null, pauses: new Set(), lastSeen: 0, lastPing: 0, guestCid: '', verMismatch: false });
 }
 function startOffline(mode, human, rules) {
   clearTimers(); leaveOnline();
   A.mode = mode; A.human = human; A.me = human;
   A.S = R.newGame(rules);
+  arm('select');
   resetRoundUI(); justPlaced.clear();
   setUrl('');
   render();
@@ -108,6 +114,10 @@ function startHost(me, rules, resume) {
   A.secret = resume ? resume.secret || null : null;
   A.guestSeen = !!(resume && resume.guestSeen);
   A.conn = A.guestSeen ? 'lost' : 'waiting';
+  A.S.rules = R.sanitizeRules(A.S.rules);
+  A.S.timeouts = A.S.timeouts || { sel: false, 1: false, 2: false };
+  // 새로고침으로 이어서 할 때는 상대가 다시 붙을 때까지 시간을 멈춘다
+  if (A.guestSeen && A.S.deadline != null) { A.pausedAt = (resume && resume.t) || Date.now(); A.pauses.add('guest'); }
   resetRoundUI(); justPlaced.clear();
   setUrl('?host=' + A.code);
   if (A.S.phase === 'reveal') R.finishRound(A.S); // 공개 도중 새로고침했다면 마저 공개
@@ -116,7 +126,8 @@ function startHost(me, rules, resume) {
   A.link = new HostLink(A.code, {
     onReady: () => { A.ready = true; render(); },
     onMessage: m => { onHostMessage(m); },
-    onGuestLeft: () => { A.conn = 'lost'; render(); },
+    onGuestLeft: () => { markGuestLost(); },
+    canReplace: cid => cid === A.guestCid || A.conn !== 'open',
     onError: () => { if (!A.guestSeen || A.conn !== 'open') { A.conn = A.guestSeen ? 'lost' : 'error'; render(); } },
   });
   A.link.start();
@@ -138,7 +149,7 @@ function startGuest(code) {
     onFull: () => { A.conn = 'full'; render(); },
     onSlow: () => { A.slow = true; render(); },
     onError: () => { if (A.placeholder) { A.conn = 'error'; render(); } },
-  });
+  }, PROTO);
   A.link.start();
   render();
 }
@@ -147,6 +158,7 @@ function rematch() {
   clearTimers(); resetRoundUI(); justPlaced.clear();
   if (A.mode === 'online') { A.me = other(A.me); A.secret = null; } // 온라인은 흑백을 바꿔서 다시
   A.S = R.newGame(rules);
+  if (A.mode !== 'online' || A.conn === 'open') arm('select');
   sync();
 }
 
@@ -154,18 +166,44 @@ function rematch() {
 function persistHost() {
   if (A.role === 'host' && A.code) store.set(HOST_KEY + A.code, { code: A.code, S: A.S, me: A.me, secret: A.secret, guestSeen: A.guestSeen, t: Date.now() });
 }
-function sendState() { if (A.link && A.role === 'host') A.link.send({ t: 'state', S: A.S, you: other(A.me) }); }
+function sendState() { if (A.link && A.role === 'host') A.link.send({ t: 'state', S: A.S, you: other(A.me), now: Date.now(), proto: PROTO }); }
 function notify(p, text, rebid) {
   if (p === A.me) { flash(text); return; }
   if (A.link) A.link.send({ t: 'notice', text, rebid: !!rebid });
 }
+function markGuestLost() {
+  if (A.conn === 'lost') return;
+  A.conn = 'lost';
+  pause('guest');
+  persistHost();
+  render();
+}
 async function onHostMessage(m) {
   if (!m || typeof m !== 'object') return;
-  if (m.t === 'hello') { A.guestSeen = true; A.conn = 'open'; sendState(); persistHost(); render(); return; }
+  A.lastSeen = Date.now();
+  if (m.t === 'bye') { markGuestLost(); return; }
+  if (m.t === 'ping') {
+    // 신호가 잠깐 끊겼다가 같은 연결로 돌아온 경우
+    if (A.conn === 'lost' && A.guestSeen) { A.conn = 'open'; resume('guest'); sendState(); persistHost(); render(); }
+    return;
+  }
+  if (m.t === 'hello') {
+    const first = !A.guestSeen;
+    A.guestSeen = true; A.conn = 'open';
+    if (typeof m.cid === 'string') A.guestCid = m.cid;
+    A.verMismatch = m.proto !== PROTO;
+    resume('guest');
+    if (first && A.S.deadline == null && A.S.phase === 'select') arm('select'); // 상대가 들어온 순간부터 1라운드 시간 시작
+    sendState(); persistHost(); render();
+    return;
+  }
   if (m.t === 'act' && m.action && typeof m.action === 'object') await engineApply(m.action, other(A.me));
 }
 function onGuestMessage(m) {
   if (!m || typeof m !== 'object') return;
+  A.lastSeen = Date.now();
+  if (m.t === 'bye') { A.conn = 'lost'; if (A.link) A.link.reset(1500); render(); return; }
+  if (m.t === 'ping') { if (A.conn === 'lost' && !A.placeholder) { A.conn = 'open'; render(); } return; }
   if (m.t === 'state' && m.S && Array.isArray(m.S.board)) {
     const prev = A.S, S = m.S;
     if (!A.placeholder && prev && prev.gid === S.gid && prev.n === S.n) {
@@ -173,6 +211,8 @@ function onGuestMessage(m) {
     }
     if (!prev || prev.gid !== S.gid) { A.verify = ''; A.verifiedKey = ''; }
     A.S = S; A.me = m.you === B ? B : W; A.placeholder = false; A.conn = 'open'; A.slow = false;
+    if (typeof m.now === 'number') A.offset = m.now - Date.now();
+    A.verMismatch = m.proto !== PROTO;
     render();
     guestFollowUp();
   } else if (m.t === 'notice') {
@@ -251,7 +291,7 @@ async function engineApply(a, from) {
       if (S.phase === 'bid' && S.commits[from] && !S.bids[from]) { S.commits[from] = null; ok = true; }
       break;
     case 'next':
-      if (R.advanceRound(S)) { ok = true; resetRoundUI(); }
+      if (R.advanceRound(S)) { ok = true; resetRoundUI(); if (S.phase === 'select') arm('select'); }
       break;
     case 'rematch':
       if (S.phase === 'over') { rematch(); return; }
@@ -262,12 +302,15 @@ async function engineApply(a, from) {
 function onAuctionStart() {
   const S = A.S;
   A.draft = [0, 0, 0];
+  if (A.mode === 'local') S.deadline = null; // 한 화면 2인은 각자 입력 화면을 연 순간부터 잰다
+  else arm('bid');
   if (A.mode === 'ai') { const ai = other(A.human); R.placeBid(S, ai, aiBid(S, ai)); }
   else if (A.mode === 'local') { A.local.queue = [S.selector, other(S.selector)]; A.local.bidIndex = 0; nextLocalBidder(); }
   else { A.secret = null; }
 }
 function nextLocalBidder() {
   const L = A.local;
+  A.S.deadline = null;
   L.bidder = L.queue.length ? L.queue.shift() : 0;
   if (L.bidder) { L.bidIndex++; L.curtain = true; A.draft = [0, 0, 0]; }
 }
@@ -282,6 +325,7 @@ async function pump() {
     }
   }
   if (S.phase === 'bid' && S.bids[B] && S.bids[W]) {
+    S.deadline = null;
     R.resolveAuction(S);
     sync();
     runReveal();
@@ -363,11 +407,14 @@ function stepBid(k, d) {
   updateBidSummary();
 }
 function focusBid() { if (COARSE) return; setTimeout(() => { const el = $('bid0'); if (el) { el.focus(); el.select(); } }, 30); }
-async function seal() {
+async function seal(auto) {
   const S = A.S, p = myBidder();
   if (!p || (A.mode === 'local' && A.local.curtain)) return;
-  const d = readDraft();
-  if (sum(d) > S.coins[p]) { flash('입찰 합계가 가진 코인보다 많습니다.'); return; }
+  let d = readDraft();
+  if (sum(d) > S.coins[p]) {
+    if (!auto) { flash('입찰 합계가 가진 코인보다 많습니다.'); return; }
+    d = [0, 0, 0]; // 시간 초과인데 합계가 넘치면 0으로
+  }
   if (A.mode === 'online') {
     const btn = $('btnSeal'); if (btn) btn.disabled = true;
     const salt = R.randomSalt(), hash = await R.hashBid(d, salt);
@@ -380,6 +427,113 @@ async function seal() {
     await act({ type: 'bid', bids: d }, p);
   }
 }
+
+/* ---------- 시간 제한 ---------- */
+// 마감 시각은 진행을 맡은 기기(혼자 하는 모드는 내 기기, 온라인은 방장)의 시계로 S.deadline에 담는다.
+const GRACE = 6000;       // 온라인: 참가자 기기의 자동 봉인이 도착하기를 기다리는 여유
+const PING_MS = 2000;     // 연결 확인 신호 간격
+const SILENT_MS = 7000;   // 이만큼 신호가 없으면 끊긴 것으로 본다
+const MAX_PAUSE = 120000; // 상대가 끊겨도 시간은 최대 2분까지만 멈춘다
+const fired = new Set();
+const isEngine = () => A.mode !== 'online' || A.role === 'host';
+function arm(kind) {
+  const S = A.S, sec = kind === 'select' ? S.rules.selectSec : S.rules.bidSec;
+  S.deadline = sec ? Date.now() + sec * 1000 : null;
+  S.deadlineSpan = sec * 1000;
+  if (A.pausedAt != null) A.pausedAt = Date.now(); // 멈춘 상태에서 새로 걸면 지금부터 멈춘 것으로
+}
+function pause(reason) {
+  if (!A.pauses.size) A.pausedAt = Date.now();
+  A.pauses.add(reason);
+}
+function resume(reason) {
+  if (!A.pauses.delete(reason) || A.pauses.size) return;
+  if (A.S && A.S.deadline != null && A.pausedAt != null) A.S.deadline += Date.now() - A.pausedAt;
+  A.pausedAt = null;
+}
+function timerState() {
+  const S = A.S;
+  if (!S || S.deadline == null || A.placeholder || (S.phase !== 'select' && S.phase !== 'bid')) return null;
+  if (A.mode === 'online' && A.role === 'host' && !A.guestSeen) return null;
+  const enginePaused = A.pausedAt != null;
+  const guestPaused = A.role === 'guest' && A.conn !== 'open';
+  const now = enginePaused ? A.pausedAt : Date.now() + A.offset;
+  return { rem: S.deadline - now, span: S.deadlineSpan || 60000, paused: enginePaused || guestPaused };
+}
+function updateTimers() {
+  const t = timerState();
+  document.querySelectorAll('[data-timer]').forEach(el => {
+    el.hidden = !t;
+    if (!t) return;
+    const secs = Math.max(0, Math.ceil(t.rem / 1000));
+    el.classList.toggle('urgent', !t.paused && secs <= 10);
+    el.classList.toggle('paused', t.paused);
+    const num = el.querySelector('.timer-num');
+    if (num) num.textContent = t.paused ? '멈춤' : `${secs}초`;
+    const bar = el.querySelector('.timer-bar i');
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, (t.rem / t.span) * 100))}%`;
+  });
+}
+function heartbeat() {
+  if (A.mode !== 'online' || !A.link) return;
+  const now = Date.now();
+  if (now - A.lastPing >= PING_MS) { A.lastPing = now; A.link.send({ t: 'ping' }); }
+  if (A.role === 'host') {
+    if (A.conn === 'open' && A.lastSeen && now - A.lastSeen > SILENT_MS) markGuestLost();
+    if (A.pauses.has('guest') && A.pausedAt != null && now - A.pausedAt > MAX_PAUSE) { resume('guest'); persistHost(); render(); }
+  } else if (A.conn === 'open' && !A.placeholder && A.lastSeen && now - A.lastSeen > SILENT_MS) {
+    A.conn = 'lost';
+    A.link.reset(500); // 방장 쪽 연결이 죽었을 수 있으니 새로 붙는다
+    render();
+  }
+}
+function tick() {
+  const S = A.S;
+  heartbeat();
+  updateTimers();
+  const t = timerState();
+  if (!t || t.paused || t.rem > 0) return;
+  const key = `${S.gid}:${S.round}:${S.phase}:${S.deadline}`;
+  // 내 입찰은 내 기기에서 자동 봉인: 입력해 둔 금액 그대로, 가진 코인을 넘으면 0
+  if (S.phase === 'bid' && myBidder() && !(A.mode === 'local' && A.local.curtain) && !fired.has(key + ':seal')) {
+    fired.add(key + ':seal');
+    flash('입찰 시간이 끝나 입력해 둔 금액으로 자동 봉인했습니다.');
+    seal(true);
+  }
+  if (!isEngine()) return;
+  if (S.phase === 'select' && !fired.has(key + ':select')) { fired.add(key + ':select'); autoSelect(); }
+  if (S.phase === 'bid' && A.mode === 'online' && t.rem < -GRACE && !fired.has(key + ':forfeit')) { fired.add(key + ':forfeit'); forfeitGuest(); }
+}
+function notifyAll(text) {
+  flash(text);
+  if (A.mode === 'online' && A.link) A.link.send({ t: 'notice', text });
+}
+function autoSelect() {
+  const S = A.S;
+  if (S.phase !== 'select') return;
+  const t = R.pickTriple(S, S.sel);
+  if (!t) return;
+  S.sel = t;
+  S.timeouts = S.timeouts || { sel: false, 1: false, 2: false };
+  S.timeouts.sel = true;
+  if (R.startAuction(S)) {
+    onAuctionStart();
+    notifyAll(`${cn(S.selector)}의 칸 선택 시간이 끝나 남은 칸을 무작위로 골랐습니다.`);
+    pump();
+  }
+}
+// 온라인 방장: 마감이 지나도 참가자 봉인이 오지 않으면 이번 라운드는 0코인
+async function forfeitGuest() {
+  const S = A.S, g = other(A.me);
+  if (S.phase !== 'bid' || S.bids[g]) return;
+  S.bids[g] = [0, 0, 0]; S.salts[g] = null;
+  if (!S.commits[g]) S.commits[g] = 'timeout';
+  S.timeouts = S.timeouts || { sel: false, 1: false, 2: false };
+  S.timeouts[g] = true;
+  notify(g, '입찰 시간 안에 봉인이 도착하지 않아 이번 라운드는 0코인으로 처리했습니다.');
+  await pump();
+}
+const timerHtml = label => `<div class="timer" data-timer hidden><span class="timer-label">${label}</span><div class="timer-bar"><i></i></div><span class="timer-num"></span></div>`;
 
 /* ---------- 판 그리기 ---------- */
 function buildBoardSvg(n) {
@@ -492,7 +646,8 @@ function renderMeta() {
   } else {
     chips.push([A.mode === 'ai' ? `컴퓨터 대전 · 나는 ${cn(A.human)}` : '한 화면 2인']);
   }
-  if (!A.placeholder) chips.push([`${S.n} × ${S.n}`], [`라운드마다 ${r.grant}코인`], ['남긴 코인 절반 이월'], [`최대 ${r.cap}코인`], [r.exact ? '정확히 5목' : '5목 이상 승리']);
+  const secs = s => (s ? `${s}초` : '무제한');
+  if (!A.placeholder) chips.push([`${S.n} × ${S.n}`], [`라운드마다 ${r.grant}코인`], ['남긴 코인 절반 이월'], [`최대 ${r.cap}코인`], [`선택 ${secs(r.selectSec)} · 입찰 ${secs(r.bidSec)}`], [r.exact ? '정확히 5목' : '5목 이상 승리']);
   setHTML($('meta'), chips.map(([t, c]) => `<span${c ? ` class="${c}"` : ''}>${t}</span>`).join(''));
   setHTML($('howtoCoin'), `<b>코인</b> 라운드마다 ${r.grant}코인씩 받습니다. 걸지 않고 남긴 코인은 절반(소수점 버림)만 다음 라운드로 넘어가고, 한 라운드 보유량은 최대 ${r.cap}코인입니다.`);
 }
@@ -538,6 +693,7 @@ function bannersHtml() {
   if (A.conn === 'lost') h += `<div class="banner">${A.role === 'host' ? '상대 연결이 끊겼습니다. 상대가 같은 링크로 다시 들어오면 이어서 진행합니다.' : '방장과 연결이 끊겼습니다. 다시 연결하는 중입니다.'}</div>`;
   if (A.conn === 'error') h += `<div class="banner">연결 서버와 통신이 원활하지 않습니다. 계속 안 되면 새로고침하세요.</div>`;
   if (A.verify) h += `<div class="banner">${A.verify}</div>`;
+  if (A.verMismatch) h += `<div class="banner">상대와 게임 버전이 다릅니다. 사이트가 막 업데이트됐을 수 있으니 두 사람 모두 새로고침하세요.</div>`;
   return h;
 }
 function specialHtml() {
@@ -568,18 +724,19 @@ function selectHtml(eb) {
   if (canSelectNow()) {
     const title = A.mode === 'online' ? '내 차례: 이어진 3칸을 고르세요' : `${cn(s)}이 이어진 3칸을 고릅니다`;
     return eb('칸 선택') + `<h2>${st(s, 'lg')}${title}</h2>
+      ${timerHtml('남은 시간')}
       <p class="muted">가로·세로·대각선으로 이어진 빈 칸 3개를 누르세요. 양 끝 두 칸만 눌러도 가운데가 채워집니다.</p>
       ${selChips()}
       <div class="actions"><button type="button" class="btn ghost" data-act="clear"${S.sel.length ? '' : ' disabled'}>다시 고르기</button><button type="button" class="btn pick" data-act="start"${S.sel.length === 3 ? '' : ' disabled'}>이 3칸으로 경매 시작</button></div>
       <p class="note">${cn(s)}${meTag(s)}이 이번 라운드 선택자입니다. 입찰액이 같은 칸은 ${cn(s)}이 가져갑니다.</p>`;
   }
   if (isAI(s)) return eb('칸 선택') + `<h2>${st(s, 'lg')}컴퓨터가 3칸을 고르는 중</h2><p class="muted">고른 칸이 판에 표시되면 곧바로 입찰로 넘어갑니다.</p>` + selChips();
-  return eb('칸 선택') + `<h2>${st(s, 'lg')}상대(${cn(s)})가 3칸을 고르는 중</h2><p class="muted">상대가 고르는 칸이 판에 실시간으로 보입니다. 이번 라운드는 상대가 선택자라 금액이 같은 칸은 상대가 가져갑니다.</p>` + selChips();
+  return eb('칸 선택') + `<h2>${st(s, 'lg')}상대(${cn(s)})가 3칸을 고르는 중</h2>${timerHtml('상대 남은 시간')}<p class="muted">상대가 고르는 칸이 판에 실시간으로 보입니다. 이번 라운드는 상대가 선택자라 금액이 같은 칸은 상대가 가져갑니다.</p>` + selChips();
 }
 function bidFormHtml(b) {
   const S = A.S, have = S.coins[b];
   const tag = A.mode === 'local' ? `봉인 입찰 ${A.local.bidIndex}/2` : '봉인 입찰';
-  let h = `<p class="eyebrow">${S.round}라운드 · ${tag}</p><h2>${st(b, 'lg')}${A.mode === 'online' ? '내 입찰' : cn(b) + '의 입찰'}</h2><p class="muted">칸마다 걸 코인을 정하세요. 0도 걸 수 있습니다.</p><div class="bid-rows">`;
+  let h = `<p class="eyebrow">${S.round}라운드 · ${tag}</p><h2>${st(b, 'lg')}${A.mode === 'online' ? '내 입찰' : cn(b) + '의 입찰'}</h2>${timerHtml('남은 시간')}<p class="muted">칸마다 걸 코인을 정하세요. 0도 걸 수 있습니다. 시간이 끝나면 입력해 둔 금액으로 자동 봉인됩니다.</p><div class="bid-rows">`;
   S.sel.forEach((cell, k) => {
     h += `<div class="bid-row"><span class="badge">${k + 1}</span><span class="coord">${cname(cell)}</span><div class="stepper">
       <button type="button" data-act="dec" data-k="${k}" aria-label="${k + 1}번 칸 입찰 1 줄이기">−</button>
@@ -608,7 +765,7 @@ function bidWaitHtml(eb) {
   const sec = A.secret && A.secret.gid === S.gid && A.secret.round === S.round ? A.secret : null;
   const mine = sec ? `<div class="my-bid">내 입찰 ${S.sel.map((c, k) => `<span><span class="badge">${k + 1}</span>${sec.bids[k]}</span>`).join('')}</div>` : '';
   const msg = S.commits[me] && S.commits[opp] ? '둘 다 봉인했습니다. 공개하는 중' : S.commits[me] ? '상대가 입찰하는 중' : '봉인값을 보내는 중';
-  return eb('봉인 입찰') + `<h2>${st(me, 'lg')}입찰을 봉인했습니다</h2>${mine}<p class="muted"><span class="wait-dots">${msg}</span></p><p class="note">상대에게는 입찰액 대신 암호화된 봉인값만 전달됩니다. 두 사람이 모두 봉인하면 동시에 공개됩니다.</p>`;
+  return eb('봉인 입찰') + `<h2>${st(me, 'lg')}입찰을 봉인했습니다</h2>${mine}${S.commits[opp] ? '' : timerHtml('입찰 마감까지')}<p class="muted"><span class="wait-dots">${msg}</span></p><p class="note">상대에게는 입찰액 대신 암호화된 봉인값만 전달됩니다. 두 사람이 모두 봉인하면 동시에 공개됩니다.</p>`;
 }
 function revealTable() {
   const S = A.S, res = S.roundResult.res, revealing = S.phase === 'reveal';
@@ -633,7 +790,8 @@ function revealTable() {
 function summaryHtml() {
   const rr = A.S.roundResult, cnt = { 1: 0, 2: 0 };
   rr.res.forEach(r => { cnt[r.win]++; });
-  const line = p => `<span>${st(p)}${cn(p)}${meTag(p)} <b>${cnt[p]}칸</b> · 사용 <b>${rr.spent[p]}</b> · 남음 ${rr.left[p]} → 이월 <b>${rr.carry[p]}</b></span>`;
+  const to = A.S.timeouts || {};
+  const line = p => `<span>${st(p)}${cn(p)}${meTag(p)} <b>${cnt[p]}칸</b> · 사용 <b>${rr.spent[p]}</b> · 남음 ${rr.left[p]} → 이월 <b>${rr.carry[p]}</b>${to[p] ? ' <span class="lg-to">시간 초과</span>' : ''}</span>`;
   return `<div class="summary">${line(B)}${line(W)}</div>`;
 }
 function resultHtml(eb) {
@@ -694,7 +852,7 @@ function renderLog() {
     return;
   }
   setHTML($('log'), S.log.slice().reverse().map(L => `<li>
-    <div class="lg-head"><span class="lg-r">R${L.round}</span>${st(L.selector)}<span>${cn(L.selector)} 선택</span><span class="lg-cells">${L.cells.map(cname).join(' · ')}</span></div>
+    <div class="lg-head"><span class="lg-r">R${L.round}</span>${st(L.selector)}<span>${cn(L.selector)} 선택</span>${L.timeouts && L.timeouts.sel ? '<span class="lg-to">자동 선택</span>' : ''}${L.timeouts && (L.timeouts[B] || L.timeouts[W]) ? `<span class="lg-to">${[B, W].filter(p => L.timeouts[p]).map(cn).join('·')} 입찰 시간 초과</span>` : ''}<span class="lg-cells">${L.cells.map(cname).join(' · ')}</span></div>
     <div class="lg-bids"><span>${st(B)}${L.bids[B].join(' / ')}</span><span>${st(W)}${L.bids[W].join(' / ')}</span><span class="lg-res">→ ${L.wins.map((w, k) => st(w) + (L.ties[k] ? '<sup title="동점, 선택자 우선">=</sup>' : '')).join('')}</span>${L.carry ? `<span>이월 흑 ${L.carry[B]} · 백 ${L.carry[W]}</span>` : ''}</div>
   </li>`).join(''));
 }
@@ -725,17 +883,24 @@ function render() {
   startSet = canSelectNow() ? R.candidates(S, []) : new Set();
   renderStones(); renderMarks(); renderHover();
   renderMeta(); renderPlayers(); renderPhase(); renderRoom(); renderLog(); renderCaption();
+  updateTimers();
   maybeAI();
 }
 
 /* ---------- 메뉴(새 게임 / 방 만들기 / 참가) ---------- */
+// 혼자 하는 모드에서는 메뉴·규칙 창을 보는 동안 시간을 멈춘다 (온라인은 상대가 기다리므로 멈추지 않음)
 function openOverlay(id) {
   const o = $(id);
   o.hidden = false;
+  if (A.mode !== 'online') pause('overlay');
   const f = o.querySelector('input:checked, button, input');
   if (f && !COARSE) f.focus();
 }
-function closeOverlays() { document.querySelectorAll('.overlay').forEach(o => { o.hidden = true; }); }
+function closeOverlays() {
+  document.querySelectorAll('.overlay').forEach(o => { o.hidden = true; });
+  resume('overlay');
+  if (A.S) render();
+}
 function openLobby() {
   const p = loadPrefs(), E = $('setForm').elements;
   E.namedItem('mode').value = p.mode;
@@ -744,6 +909,8 @@ function openLobby() {
   E.namedItem('cap').value = p.rules.cap;
   E.namedItem('size').value = String(p.rules.size);
   E.namedItem('exact').value = p.rules.exact ? '1' : '0';
+  E.namedItem('selectSec').value = p.rules.selectSec;
+  E.namedItem('bidSec').value = p.rules.bidSec;
   $('joinCode').value = '';
   syncLobby();
   openOverlay('lobby');
@@ -760,7 +927,9 @@ function syncLobby() {
   const g = R.clampInt(E.namedItem('grant').value, 1, 999, 10);
   const c = Math.max(g, R.clampInt(E.namedItem('cap').value, 1, 999, 15));
   const sz = E.namedItem('size').value || '15';
-  $('ruleSummary').textContent = `규칙 설정 · 라운드마다 ${g}코인 · 최대 ${c} · ${sz}×${sz}`;
+  const rr = R.sanitizeRules({ selectSec: E.namedItem('selectSec').value, bidSec: E.namedItem('bidSec').value });
+  const secs = s => (s ? `${s}초` : '무제한');
+  $('ruleSummary').textContent = `규칙 설정 · 라운드마다 ${g}코인 · 최대 ${c} · 선택 ${secs(rr.selectSec)} · 입찰 ${secs(rr.bidSec)} · ${sz}×${sz}`;
   $('leaveNote').hidden = A.mode !== 'online';
 }
 
@@ -779,7 +948,7 @@ function handleAct(a, el) {
   switch (a) {
     case 'clear': if (canSelectNow()) act({ type: 'sel', cells: [] }, S.selector); break;
     case 'start': if (canSelectNow()) act({ type: 'start' }, S.selector); break;
-    case 'open': A.local.curtain = false; render(); focusBid(); break;
+    case 'open': A.local.curtain = false; arm('bid'); render(); focusBid(); break;
     case 'inc': case 'dec': stepBid(Number(el.dataset.k), a === 'inc' ? 1 : -1); break;
     case 'seal': seal(); break;
     case 'next': act({ type: 'next' }, S.selector); break;
@@ -823,7 +992,10 @@ $('setForm').addEventListener('submit', e => {
   e.preventDefault();
   const E = e.target.elements, mode = E.namedItem('mode').value;
   const human = Number(E.namedItem('human').value) === W ? W : B;
-  const rules = R.sanitizeRules({ grant: E.namedItem('grant').value, cap: E.namedItem('cap').value, size: E.namedItem('size').value, exact: E.namedItem('exact').value === '1' });
+  const rules = R.sanitizeRules({
+    grant: E.namedItem('grant').value, cap: E.namedItem('cap').value, size: E.namedItem('size').value, exact: E.namedItem('exact').value === '1',
+    selectSec: E.namedItem('selectSec').value, bidSec: E.namedItem('bidSec').value,
+  });
   store.set(PREFS_KEY, { mode, human, rules });
   closeOverlays();
   if (mode === 'online') startHost(human, rules);
@@ -840,6 +1012,14 @@ $('joinForm').addEventListener('submit', e => {
 /* ---------- 시작 ---------- */
 function boot() {
   cleanupHosts();
+  setInterval(tick, 250);
+  // 창을 닫거나 새로고침할 때 상대에게 바로 알린다
+  // 연결도 바로 닫아 두면 상대가 더 빨리 알아채고, 방장 새로고침 때는 방 ID를 금방 다시 쓸 수 있다
+  window.addEventListener('pagehide', () => {
+    if (!A.link) return;
+    A.link.send({ t: 'bye' });
+    A.link.destroy();
+  });
   const q = new URLSearchParams(location.search);
   const room = normalizeCode(q.get('room')), host = normalizeCode(q.get('host'));
   if (room) { startGuest(room); return; }

@@ -110,6 +110,18 @@ button,input{font:inherit;color:inherit}
 .actions{display:flex;gap:8px;flex-wrap:wrap}
 .actions .btn{flex:1 1 auto}
 
+.timer{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;font-size:12.5px;color:var(--ink-2)}
+.timer-bar{height:6px;border-radius:999px;background:var(--line);overflow:hidden}
+.timer-bar i{display:block;height:100%;width:100%;background:var(--pick);border-radius:inherit;transition:width .25s linear}
+.timer-num{font-family:var(--f-num);font-weight:600;color:var(--ink);min-width:3em;text-align:right;font-variant-numeric:tabular-nums}
+.timer.urgent .timer-bar i{background:var(--alert)}
+.timer.urgent .timer-num{color:var(--alert)}
+.timer.paused .timer-bar i{background:var(--ink-2);opacity:.4}
+.cap-timer{display:inline-flex;align-items:center;padding:1px 9px;border-radius:999px;border:1px solid var(--line);background:var(--surface)}
+.cap-timer .timer-num{min-width:0;font-size:12.5px;color:var(--ink-2)}
+.cap-timer.urgent{border-color:var(--alert)}
+.cap-timer.urgent .timer-num{color:var(--alert)}
+.lg-to{font-size:11px;font-weight:600;color:var(--alert);border:1px solid currentColor;border-radius:999px;padding:0 6px;line-height:1.5}
 .sel-chips{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .sel-chip{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:9px;background:var(--pick-bg);font-family:var(--f-num);font-weight:600;font-size:15px}
 .sel-chip.empty{background:var(--surface-2);color:var(--ink-2);font-weight:500}

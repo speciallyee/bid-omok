@@ -3,7 +3,7 @@ export const B = 1, W = 2;
 export const other = p => 3 - p;
 export const LETTERS = 'ABCDEFGHIJKLMNOPQRS';
 export const DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];
-export const RULE_DEFAULTS = { grant: 10, cap: 15, size: 15, exact: false };
+export const RULE_DEFAULTS = { grant: 10, cap: 15, size: 15, exact: false, selectSec: 60, bidSec: 60 };
 
 export const sum = a => a.reduce((x, y) => x + y, 0);
 export const colorName = p => (p === B ? '흑' : '백');
@@ -17,7 +17,12 @@ export function sanitizeRules(r) {
   r = r || {};
   const grant = clampInt(r.grant, 1, 999, RULE_DEFAULTS.grant);
   const cap = Math.max(grant, clampInt(r.cap, 1, 999, RULE_DEFAULTS.cap));
-  return { grant, cap, size: Number(r.size) === 19 ? 19 : 15, exact: !!r.exact };
+  // 제한 시간(초): 0이면 무제한, 그 밖에는 10~600초
+  const secs = (v, d) => { const t = clampInt(v, 0, 600, d); return t === 0 ? 0 : Math.max(10, t); };
+  return {
+    grant, cap, size: Number(r.size) === 19 ? 19 : 15, exact: !!r.exact,
+    selectSec: secs(r.selectSec, RULE_DEFAULTS.selectSec), bidSec: secs(r.bidSec, RULE_DEFAULTS.bidSec),
+  };
 }
 
 // 코인: 입찰하지 않고 남긴 코인은 절반(버림)만 이월, 다음 라운드 = min(최대, 지급 + 이월)
@@ -36,6 +41,8 @@ export function newGame(rules) {
     bids: { 1: null, 2: null }, commits: { 1: null, 2: null }, salts: { 1: null, 2: null },
     revealed: 0, roundResult: null, lastPlaced: [], log: [],
     winner: 0, winLine: [], endReason: '',
+    deadline: null, deadlineSpan: 0,               // 지금 단계의 마감 시각(진행 기기 기준 ms)
+    timeouts: { sel: false, 1: false, 2: false },  // 이번 라운드 시간 초과 기록
   };
 }
 
@@ -103,6 +110,15 @@ export function toggleCell(S, sel, i) {
   }
   if (candidates(S, []).has(i)) return { sel: [i] };
   return { error: '이 칸을 지나는 빈 3칸 줄이 없습니다.' };
+}
+
+// 선택 시간이 끝났을 때: 고르던 칸을 포함하는 3칸 중 하나를 무작위로
+export function pickTriple(S, partial) {
+  const all = triples(S);
+  if (!all.length) return null;
+  const pool = all.filter(t => (partial || []).every(x => t.includes(x)));
+  const list = pool.length ? pool : all;
+  return list[Math.floor(Math.random() * list.length)].slice();
 }
 
 export function fiveLine(S, board, i, p) {
@@ -208,6 +224,7 @@ export function finishRound(S) {
     bids: { 1: S.bids[B].slice(), 2: S.bids[W].slice() },
     wins: res.map(r => r.win), ties: res.map(r => r.tie),
     carry: { 1: rr.carry[B], 2: rr.carry[W] },
+    timeouts: Object.assign({ sel: false, 1: false, 2: false }, S.timeouts),
   });
   let w = 0, reason = '';
   if (lines[B] && lines[W]) {
@@ -232,6 +249,7 @@ export function advanceRound(S) {
   S.sel = [];
   S.bids = { 1: null, 2: null }; S.commits = { 1: null, 2: null }; S.salts = { 1: null, 2: null };
   S.roundResult = null; S.revealed = 0; S.phase = 'select';
+  S.timeouts = { sel: false, 1: false, 2: false }; S.deadline = null;
   if (!triples(S).length) {
     S.phase = 'over'; S.winner = 0; S.winLine = [];
     S.endReason = '더 고를 수 있는 빈 3칸이 없어 무승부입니다.';

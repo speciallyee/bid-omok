@@ -39,15 +39,23 @@ export class HostLink {
       this.h.onError && this.h.onError(SIGNAL_ERRORS.includes(err.type) ? 'signal' : err.type || 'error');
     });
   }
+  // 새 연결은 첫 인사(hello)를 보고 받아들인다.
+  // 같은 참가자의 재접속이거나 기존 참가자가 이미 끊긴 상태면 새 연결로 갈아타고, 아니면 '방이 가득 참'.
   accept(c) {
-    if (this.conn && this.conn.open) {
-      c.on('open', () => { try { c.send({ t: 'full' }); } catch (e) { /* ignore */ } setTimeout(() => c.close(), 400); });
-      return;
-    }
-    if (this.conn) { try { this.conn.close(); } catch (e) { /* ignore */ } }
-    this.conn = c;
-    c.on('open', () => this.h.onGuest && this.h.onGuest());
-    c.on('data', d => this.h.onMessage && this.h.onMessage(d));
+    c.on('data', d => {
+      if (c === this.conn) { this.h.onMessage && this.h.onMessage(d); return; }
+      if (!d || d.t !== 'hello') return; // 버려진 예전 연결에서 늦게 온 신호는 무시
+      const busy = this.conn && this.conn.open;
+      if (busy && this.h.canReplace && !this.h.canReplace(d.cid)) {
+        try { c.send({ t: 'full' }); } catch (e) { /* ignore */ }
+        setTimeout(() => { try { c.close(); } catch (e) { /* ignore */ } }, 400);
+        return;
+      }
+      const old = this.conn;
+      this.conn = c;
+      if (old && old !== c) { try { old.close(); } catch (e) { /* ignore */ } }
+      this.h.onMessage && this.h.onMessage(d);
+    });
     const gone = () => { if (this.conn === c) { this.conn = null; this.h.onGuestLeft && this.h.onGuestLeft(); } };
     c.on('close', gone);
     c.on('error', gone);
@@ -57,8 +65,8 @@ export class HostLink {
 }
 
 export class GuestLink {
-  constructor(code, cid, h) {
-    this.code = code; this.cid = cid; this.h = h;
+  constructor(code, cid, h, proto) {
+    this.code = code; this.cid = cid; this.h = h; this.proto = proto;
     this.peer = null; this.conn = null; this.dead = false; this.full = false;
     this.everOpen = false; this.misses = 0; this.rt = null; this.slowT = null;
   }
@@ -94,11 +102,18 @@ export class GuestLink {
     c.on('open', () => {
       clearTimeout(this.slowT);
       this.everOpen = true; this.misses = 0;
-      c.send({ t: 'hello', cid: this.cid });
+      c.send({ t: 'hello', cid: this.cid, proto: this.proto });
       this.h.onOpen && this.h.onOpen();
     });
     c.on('data', d => {
-      if (d && d.t === 'full') { this.full = true; this.h.onFull && this.h.onFull(); this.destroy(); return; }
+      if (d && d.t === 'full') {
+        // 방장이 이전 참가자가 나간 것을 아직 모를 수 있으니 잠시 동안 다시 시도
+        this.fullTries = (this.fullTries || 0) + 1;
+        if (this.fullTries <= 5) { this.reset(3000); return; }
+        this.full = true; this.h.onFull && this.h.onFull(); this.destroy();
+        return;
+      }
+      this.fullTries = 0;
       this.h.onMessage && this.h.onMessage(d);
     });
     const gone = () => {
@@ -112,6 +127,13 @@ export class GuestLink {
     c.on('error', gone);
   }
   retry(ms) { clearTimeout(this.rt); this.rt = setTimeout(() => this.connect(), ms); }
+  // 방장이 나갔거나 신호가 끊겼을 때: 지금 연결을 버리고 다시 붙는다
+  reset(ms) {
+    const c = this.conn;
+    this.conn = null;
+    if (c) { try { c.close(); } catch (e) { /* ignore */ } }
+    if (!this.dead && !this.full) this.retry(ms || 1500);
+  }
   send(m) { if (this.conn && this.conn.open) { try { this.conn.send(m); } catch (e) { /* ignore */ } } }
   destroy() {
     this.dead = true;
