@@ -95,7 +95,7 @@ function resetRoundUI() {
 function leaveOnline() {
   if (A.link) A.link.destroy();
   Object.assign(A, { link: null, role: null, code: '', conn: 'idle', ready: false, guestSeen: false, placeholder: false, slow: false,
-    secret: null, openSent: '', uncommitSent: '', verify: '', verifiedKey: '', offset: 0, pausedAt: null, pauses: new Set(), lastSeen: 0, lastPing: 0, guestCid: '', verMismatch: false });
+    secret: null, openSent: '', uncommitSent: '', verify: '', verifiedKey: '', offset: 0, pausedAt: null, pauses: new Set(), lastSeen: 0, lastPing: 0, guestCid: '', verMismatch: false, relaying: false, relayReason: '', forceRelay: false });
 }
 function startOffline(mode, human, rules) {
   clearTimers(); leaveOnline();
@@ -122,34 +122,36 @@ function startHost(me, rules, resume) {
   setUrl('?host=' + A.code);
   if (A.S.phase === 'reveal') R.finishRound(A.S); // 공개 도중 새로고침했다면 마저 공개
   persistHost();
-  if (!peerAvailable()) { A.conn = 'error'; render(); return; }
   A.link = new HostLink(A.code, {
-    onReady: () => { A.ready = true; render(); },
+    // 직접 연결이나 중계 중 하나라도 준비되면 방이 열린 것
+    onReady: () => { A.ready = true; if (A.conn === 'error') A.conn = A.guestSeen ? 'lost' : 'waiting'; render(); },
     onMessage: m => { onHostMessage(m); },
     onGuestLeft: () => { markGuestLost(); },
     canReplace: cid => cid === A.guestCid || A.conn !== 'open',
-    onError: () => { if (!A.guestSeen || A.conn !== 'open') { A.conn = A.guestSeen ? 'lost' : 'error'; render(); } },
+    onError: () => { if (A.ready) return; A.conn = A.guestSeen ? 'lost' : 'error'; render(); },
   });
   A.link.start();
   render();
 }
-function startGuest(code) {
+function startGuest(code, forceRelay) {
   clearTimers(); leaveOnline();
   A.mode = 'online'; A.role = 'guest'; A.code = code; A.me = W;
   A.S = R.newGame(R.RULE_DEFAULTS); A.placeholder = true; A.conn = 'connecting';
   A.secret = store.get(SECRET_KEY + code, 'session');
+  A.forceRelay = !!forceRelay;
   resetRoundUI(); justPlaced.clear();
-  setUrl('?room=' + code);
-  if (!peerAvailable()) { A.conn = 'error'; render(); return; }
+  setUrl('?room=' + code + (A.forceRelay ? '&relay=1' : ''));
   A.link = new GuestLink(code, clientId(), {
     onOpen: () => { A.slow = false; render(); },
+    onRelay: reason => { A.relaying = true; A.relayReason = reason; A.slow = false; render(); },
+    onStuck: () => { if (A.placeholder) { A.conn = 'stuck'; render(); } },
     onMessage: m => { onGuestMessage(m); },
     onClose: () => { A.conn = 'lost'; render(); },
     onNoRoom: () => { A.conn = 'noroom'; render(); },
     onFull: () => { A.conn = 'full'; render(); },
     onSlow: () => { A.slow = true; render(); },
     onError: () => { if (A.placeholder) { A.conn = 'error'; render(); } },
-  }, PROTO);
+  }, PROTO, { forceRelay: A.forceRelay });
   A.link.start();
   render();
 }
@@ -633,7 +635,21 @@ function connInfo() {
     case 'noroom': return { label: '방 없음', cls: 'bad' };
     case 'full': return { label: '방이 가득 참', cls: 'bad' };
     case 'error': return { label: '연결 오류', cls: 'bad' };
+    case 'stuck': return { label: '연결 실패', cls: 'bad' };
     default: return { label: '', cls: '' };
+  }
+}
+// 지금 상대와 어떤 길로 이어져 있는지
+function viaLabel() {
+  const v = A.link && A.link.via ? A.link.via() : '';
+  return v === 'relay' ? '중계 서버 경유' : v === 'p2p' ? '직접 연결' : '';
+}
+function relayReasonText() {
+  switch (A.relayReason) {
+    case 'forced': return '중계 연결 모드로 접속했습니다.';
+    case 'signal': return '직접 연결용 서버에 닿지 않아 중계 서버로 연결합니다.';
+    case 'nolib': return '직접 연결 기능을 불러오지 못해 중계 서버로 연결합니다.';
+    default: return '직접 연결(P2P)이 열리지 않아 중계 서버로 연결합니다. 모바일 데이터나 공유기 설정 때문에 흔히 생기는 일입니다.';
   }
 }
 function renderMeta() {
@@ -643,6 +659,7 @@ function renderMeta() {
     chips.push(['온라인 1:1'], [`방 ${A.code}`]);
     if (!A.placeholder) chips.push([`나는 ${cn(A.me)}`]);
     if (c.label) chips.push([c.label, c.cls === 'open' ? 'conn-open' : c.cls === 'bad' ? 'conn-bad' : '']);
+    if (A.conn === 'open' && viaLabel()) chips.push([viaLabel()]);
   } else {
     chips.push([A.mode === 'ai' ? `컴퓨터 대전 · 나는 ${cn(A.human)}` : '한 화면 2인']);
   }
@@ -715,7 +732,9 @@ function specialHtml() {
     if (A.conn === 'noroom') return head + `<h2>방을 찾을 수 없습니다</h2><p class="muted">방 코드가 맞는지, 방장이 방 화면을 열어 두었는지 확인하세요.</p><div class="actions"><button type="button" class="btn pick" data-act="retry">다시 시도</button>${menu}</div>`;
     if (A.conn === 'full') return head + `<h2>이미 두 명이 들어와 있는 방입니다</h2><p class="muted">새 방을 만들거나 다른 코드로 참가하세요.</p><div class="actions">${menu}</div>`;
     if (A.conn === 'error') return head + `<h2>연결하지 못했습니다</h2><p class="muted">${peerAvailable() ? '연결 서버에 접속하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요.' : '온라인 연결 라이브러리를 불러오지 못했습니다. 새로고침해 보세요.'}</p><div class="actions"><button type="button" class="btn pick" data-act="retry">다시 시도</button>${menu}</div>`;
-    return head + `<h2><span class="wait-dots">연결하는 중</span></h2><p class="muted">${A.slow ? '연결이 오래 걸리고 있습니다. 방장이 방 화면을 열어 두었는지 확인하세요. 회사·학교 네트워크처럼 P2P 연결을 막는 곳에서는 붙지 않을 수 있습니다.' : '방장 브라우저와 직접 연결하고 있습니다.'}</p><div class="actions">${menu}</div>`;
+    if (A.conn === 'stuck') return head + `<h2>연결하지 못했습니다</h2><p class="muted">직접 연결도, 중계 서버 연결도 되지 않았습니다. 방 코드가 맞는지, 방장이 방 화면을 열어 두었는지 확인하고 다시 시도하세요.</p><div class="actions"><button type="button" class="btn pick" data-act="retry">다시 시도</button>${menu}</div>`;
+    if (A.relaying) return head + `<h2><span class="wait-dots">중계 서버로 연결하는 중</span></h2><p class="muted">${relayReasonText()}</p><div class="actions">${menu}</div>`;
+    return head + `<h2><span class="wait-dots">연결하는 중</span></h2><p class="muted">${A.slow ? '연결이 오래 걸리고 있습니다. 방장이 방 화면을 열어 두었는지 확인하세요.' : '방장 브라우저와 직접 연결하고 있습니다. 몇 초 안에 안 되면 중계 서버로 자동 전환합니다.'}</p><div class="actions">${menu}</div>`;
   }
   return '';
 }
@@ -843,7 +862,11 @@ function renderRoom() {
   box.hidden = !show;
   if (!show) return;
   const c = connInfo();
-  setHTML(box, `<h3>온라인 방</h3><div class="room-line"><span class="room-mini">${A.code}</span><span class="conn-chip ${c.cls}">${c.label}</span><span class="muted small">나는 ${cn(A.me)}</span></div>${shareRow()}<p class="muted small">연결이 끊기면 ${A.role === 'host' ? '상대가 이 링크로 다시 들어오면' : '이 링크를 다시 열면'} 이어서 진행합니다.</p>`);
+  const via = A.conn === 'open' ? viaLabel() : '';
+  const viaNote = via === '중계 서버 경유'
+    ? '직접 연결(P2P)이 안 되는 네트워크라 공개 중계 서버를 거쳐 주고받고 있습니다. 입찰액은 봉인된 채로 지나가므로 미리 보이지 않습니다.'
+    : via === '직접 연결' ? '두 브라우저가 서버를 거치지 않고 직접 이어져 있습니다.' : '';
+  setHTML(box, `<h3>온라인 방</h3><div class="room-line"><span class="room-mini">${A.code}</span><span class="conn-chip ${c.cls}">${c.label}</span>${via ? `<span class="conn-chip">${via}</span>` : ''}<span class="muted small">나는 ${cn(A.me)}</span></div>${viaNote ? `<p class="muted small">${viaNote}</p>` : ''}${shareRow()}<p class="muted small">연결이 끊기면 ${A.role === 'host' ? '상대가 이 링크로 다시 들어오면' : '이 링크를 다시 열면'} 이어서 진행합니다.</p>`);
 }
 function renderLog() {
   const S = A.S;
@@ -954,7 +977,7 @@ function handleAct(a, el) {
     case 'next': act({ type: 'next' }, S.selector); break;
     case 'rematch': act({ type: 'rematch' }, A.me); break;
     case 'lobby': openLobby(); break;
-    case 'retry': startGuest(A.code); break;
+    case 'retry': startGuest(A.code, A.forceRelay); break;
     case 'rehost': startHost(A.me, S.rules); break;
     case 'copy': copyLink(el); break;
     case 'share':
@@ -1022,7 +1045,7 @@ function boot() {
   });
   const q = new URLSearchParams(location.search);
   const room = normalizeCode(q.get('room')), host = normalizeCode(q.get('host'));
-  if (room) { startGuest(room); return; }
+  if (room) { startGuest(room, q.get('relay') === '1'); return; } // relay=1: 처음부터 중계 연결
   if (host) {
     const saved = store.get(HOST_KEY + host);
     if (saved && saved.S && Array.isArray(saved.S.board)) { startHost(saved.me === W ? W : B, saved.S.rules, saved); return; }
